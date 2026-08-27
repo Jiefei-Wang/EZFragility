@@ -9,28 +9,47 @@
 #' @param lambda Numeric Vector. A user supplied lambda sequence.
 #' @return adjacency matrix A
 ridge <- function(xt, xtp1, lambda) {
-    # xt and xtp1 are already transposed; dimensions are reversed
+    ridgeFit(ridgePrep(xt, xtp1), lambda)
+}
+
+
+#' Everything in the ridge fit that does not depend on lambda
+#'
+#' The SVD of xt, the per-electrode penalty scale, and the projection of xtp1 onto
+#' the right singular vectors are all fixed across a lambda search. Computing them
+#' once turns each bisection step in \code{ridgeSearch} into two matrix products.
+#'
+#' @inheritParams ridge
+#' @return list consumed by \code{ridgeFit}
+ridgePrep <- function(xt, xtp1) {
+    # xt and xtp1 are already transposed, so n and p swap roles
     Xsv <- svd(xt)
-    d <- Xsv$d
-    u <- Xsv$u
-    v <- Xsv$v
+    n <- ncol(xt)
+    list(
+        u = Xsv$u,
+        d = Xsv$d,
+        ## t(v) %*% t(xtp1): column j is electrode j's target in singular coordinates
+        W = crossprod(Xsv$v, t(xtp1)),
+        n = n,
+        rms = sqrt(rowSums(xtp1^2) / n)
+    )
+}
 
-    # Because xt is transposed, n and p swap roles
-    p <- nrow(xt) # originally ncol(xt)
-    n <- ncol(xt) # originally nrow(xt)
-    lmbd <- n * lambda
 
-    .cback <- function(i) {
-        # xtp1 columns become rows due to transposition
-        y <- xtp1[i, ] # originally xtp1[, i]
-        Lscaled <- lmbd * sum(y^2 / n)^-.5
-        dw <- d / (d^2 + Lscaled)
-        drop(u %*% (dw * t(v) %*% y))
-    }
-
-    # Adjust vapply since dimensions are swapped
-    A <- lapply(seq_len(p), .cback)
-    A <- do.call(rbind, A)
+#' Solve the ridge at one lambda from a \code{ridgePrep} factorisation
+#'
+#' @param prep list. Output of \code{ridgePrep}
+#' @param lambda Numeric. Penalty, scaled per electrode by the inverse RMS of that
+#'   electrode's target, exactly as the per-row loop did.
+#' @return adjacency matrix A with lambda and stable attributes
+ridgeFit <- function(prep, lambda) {
+    d <- prep$d
+    ## Lscaled = n * lambda / rms, one per electrode; dw is then singular values by
+    ## electrodes. A zero-variance target gives an infinite penalty and a zero row,
+    ## which is what the scalar form produced too.
+    pen <- (prep$n * lambda) / prep$rms
+    dw <- d / outer(d^2, pen, "+")
+    A <- t(prep$u %*% (dw * prep$W))
 
     isStable <- (eigen(A, FALSE, TRUE)$values |> Mod() |> max()) < 1.0
     structure(A, lambda = lambda, stable = isStable)
@@ -77,11 +96,12 @@ ridgeSearch <- function(xt, xtp1, lambda = NULL) {
     }
     low <- lambda <- 1e-4
     high <- 10
-    A <- ridge(xt, xtp1, lambda)
+    prep <- ridgePrep(xt, xtp1)
+    A <- ridgeFit(prep, lambda)
     if (!attr(A, "stable")) {
         for (i in seq_len(20L)) {
             l <- (low + high) * .5
-            A_tmp <- ridge(xt, xtp1, l)
+            A_tmp <- ridgeFit(prep, l)
             if (attr(A_tmp, "stable")) {
                 high <- lambda <- l
                 A <- A_tmp
